@@ -3,13 +3,9 @@ use core::mem;
 use bevy_app::Plugin;
 use bevy_asset::{embedded_asset, load_embedded_asset, AssetId, AssetServer, Handle};
 use bevy_camera::{visibility::ViewVisibility, Camera2d, CompositingSpace};
-use bevy_platform::collections::HashMap;
+use bevy_platform::collections::{hash_map::Entry, HashMap};
 use bevy_render::{
-    camera::{
-        extract_dirty_sort_keys, DirtySortKeys, DirtySpecializations,
-        DirtyWireframeSpecializations, ExtractedCamera,
-    },
-    erased_render_asset::ErasedRenderAssets,
+    camera::{DirtySpecializations, DirtyWireframeSpecializations, ExtractedCamera},
     material_bind_groups::{
         MaterialBindGroupIndex, MaterialBindGroupSlot, MaterialBindingId, RenderMaterialBindings,
     },
@@ -76,8 +72,6 @@ use nonmax::NonMaxU32;
 use static_assertions::const_assert_eq;
 use tracing::error;
 
-use super::PreparedMaterial2d;
-
 #[derive(Default)]
 pub struct Mesh2dRenderPlugin;
 
@@ -111,10 +105,8 @@ impl Plugin for Mesh2dRenderPlugin {
                     ),
                 )
                 .allow_ambiguous_resource::<BatchedInstanceBuffer<Mesh2dUniform>>()
-                .add_systems(
-                    ExtractSchedule,
-                    (extract_2d_meshes, extract_dirty_sort_keys::<Mesh2d>),
-                )
+                .init_resource::<Mesh2dSortKeysToRefresh>()
+                .add_systems(ExtractSchedule, extract_2d_meshes)
                 .init_resource::<PendingMeshMaterial2dQueues>()
                 .add_systems(
                     Render,
@@ -292,10 +284,14 @@ pub struct RenderMesh2dInstance {
     pub mesh_asset_id: AssetId<Mesh>,
     pub automatic_batching: bool,
     pub tag: u32,
+    pub depth_bias: f32,
 }
 
 #[derive(Default, Resource, Deref, DerefMut)]
 pub struct RenderMesh2dInstances(MainEntityHashMap<RenderMesh2dInstance>);
+
+#[derive(Default, Resource, Deref, DerefMut)]
+pub struct Mesh2dSortKeysToRefresh(Vec<MainEntity>);
 
 #[derive(Component, Default)]
 pub struct Mesh2dMarker;
@@ -340,8 +336,10 @@ pub fn extract_2d_meshes(
     ),
     mut reextract_entities: Local<MainEntityHashSet>,
     mut reextract_entities_temp: Local<MainEntityHashSet>,
+    mut sort_keys_to_refresh: ResMut<Mesh2dSortKeysToRefresh>,
 ) {
     mem::swap(&mut *reextract_entities, &mut *reextract_entities_temp);
+    sort_keys_to_refresh.clear();
 
     // First, process meshes that we recorded as potentially needing to be
     // reextracted on the previous frame.
@@ -369,6 +367,7 @@ pub fn extract_2d_meshes(
             &render_material_instances,
             &render_material_bindings,
             &mut reextract_entities,
+            &mut sort_keys_to_refresh,
         );
     }
 
@@ -387,6 +386,7 @@ pub fn extract_2d_meshes(
             &render_material_instances,
             &render_material_bindings,
             &mut reextract_entities,
+            &mut sort_keys_to_refresh,
         );
     }
 
@@ -421,6 +421,7 @@ fn extract_2d_mesh(
     render_material_instances: &RenderMaterial2dInstances,
     render_material_bindings: &RenderMaterialBindings,
     reextract_entities: &mut MainEntityHashSet,
+    sort_keys_to_refresh: &mut Vec<MainEntity>,
 ) {
     // If the mesh is invisible, we don't extract it. Remove it from the render
     // world too, if it's there.
@@ -445,20 +446,30 @@ fn extract_2d_mesh(
         .copied()
         .unwrap_or_default();
 
-    // Go ahead and extract the mesh instance.
-    render_mesh_instances.insert(
-        main_entity,
-        RenderMesh2dInstance {
-            transforms: Mesh2dTransforms {
-                world_from_local: transform.affine().into(),
-                flags: MeshFlags::empty().bits(),
-            },
-            material_bindings_index: mesh_material_binding_id,
-            mesh_asset_id: handle.0.id(),
-            automatic_batching: !no_automatic_batching,
-            tag: tag.map_or(0, |i| **i),
+    let mesh_instance = RenderMesh2dInstance {
+        transforms: Mesh2dTransforms {
+            world_from_local: transform.affine().into(),
+            flags: MeshFlags::empty().bits(),
         },
-    );
+        material_bindings_index: mesh_material_binding_id,
+        mesh_asset_id: handle.0.id(),
+        automatic_batching: !no_automatic_batching,
+        tag: tag.map_or(0, |i| **i),
+        depth_bias: 0.0,
+    };
+    match render_mesh_instances.entry(main_entity) {
+        Entry::Occupied(mut entry) => {
+            let depth_bias = entry.get().depth_bias;
+            *entry.get_mut() = RenderMesh2dInstance {
+                depth_bias,
+                ..mesh_instance
+            };
+            sort_keys_to_refresh.push(main_entity);
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(mesh_instance);
+        }
+    }
 }
 
 #[derive(Resource, Clone)]
@@ -1154,15 +1165,13 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh2d {
 }
 
 /// Sets the sort key of the retained `Transparent2d` item of every mesh in
-/// [`DirtySortKeys`] from the mesh's current `z`.
+/// [`Mesh2dSortKeysToRefresh`] from the mesh's current `z`.
 pub fn refresh_mesh2d_sort_keys(
-    dirty_sort_keys: Res<DirtySortKeys>,
+    sort_keys_to_refresh: Res<Mesh2dSortKeysToRefresh>,
     render_mesh_instances: Res<RenderMesh2dInstances>,
-    render_material_instances: Res<RenderMaterial2dInstances>,
-    render_materials: Res<ErasedRenderAssets<PreparedMaterial2d>>,
     mut transparent_phases: ResMut<ViewSortedRenderPhases<Transparent2d>>,
 ) {
-    for main_entity in dirty_sort_keys.iter() {
+    for main_entity in sort_keys_to_refresh.iter() {
         let mut items = transparent_phases
             .values_mut()
             .filter_map(|phase| phase.get_main_mut(*main_entity))
@@ -1174,15 +1183,11 @@ pub fn refresh_mesh2d_sort_keys(
         let Some(mesh_instance) = render_mesh_instances.get(main_entity) else {
             continue;
         };
-        let Some(material) = render_material_instances
-            .get(main_entity)
-            .and_then(|asset_id| render_materials.get(*asset_id))
-        else {
-            continue;
-        };
-        let mesh_z = mesh_instance.transforms.world_from_local.translation.z;
+        let sort_key = FloatOrd(
+            mesh_instance.transforms.world_from_local.translation.z + mesh_instance.depth_bias,
+        );
         for item in items {
-            item.sort_key = FloatOrd(mesh_z + material.properties.depth_bias);
+            item.sort_key = sort_key;
         }
     }
 }

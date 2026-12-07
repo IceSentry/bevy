@@ -914,6 +914,7 @@ pub fn specialize_material2d_meshes(
                 // The instance may have been extracted before the material was prepared,
                 // or the material may have been reallocated to a new binding.
                 mesh_instance.material_bindings_index = material_2d.binding;
+                mesh_instance.depth_bias = material_2d.properties.depth_bias;
 
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id) else {
                     // Retry specialization once the mesh is ready.

@@ -554,6 +554,7 @@ pub fn extract_colored_mesh2d(
                 material_bindings_index: MaterialBindingId::default(),
                 automatic_batching: false,
                 tag: 0,
+                depth_bias: 0.0,
             },
         );
     }
