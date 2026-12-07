@@ -459,12 +459,17 @@ fn extract_2d_mesh(
     };
     match render_mesh_instances.entry(main_entity) {
         Entry::Occupied(mut entry) => {
-            let depth_bias = entry.get().depth_bias;
+            let old = entry.get();
+            let z_changed = old.transforms.world_from_local.translation.z
+                != mesh_instance.transforms.world_from_local.translation.z;
+            let depth_bias = old.depth_bias;
             *entry.get_mut() = RenderMesh2dInstance {
                 depth_bias,
                 ..mesh_instance
             };
-            sort_keys_to_refresh.push(main_entity);
+            if z_changed {
+                sort_keys_to_refresh.push(main_entity);
+            }
         }
         Entry::Vacant(entry) => {
             entry.insert(mesh_instance);

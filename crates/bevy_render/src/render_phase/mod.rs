@@ -1971,6 +1971,9 @@ where
 
     /// Sorts all of its [`PhaseItem`]s.
     pub fn sort(&mut self) {
+        if self.items.values().is_sorted_by_key(I::sort_key) {
+            return;
+        }
         I::sort(&mut self.items);
     }
 
